@@ -14,7 +14,7 @@ ATTI = {"cp": "regio.decreto:1930-10-19;1398:1", "cpp": "decreto.del.presidente.
   "l689_1981": "legge:1981-11-24;689", "l394_1991": "legge:1991-12-06;394", "l157_1992": "legge:1992-02-11;157",
   "dlgs527_1992": "decreto.legislativo:1992-12-30;527", "dlgs204_2010": "decreto.legislativo:2010-10-26;204",
   "dlgs8_2016": "decreto.legislativo:2016-01-15;8", "dlgs104_2018": "decreto.legislativo:2018-08-10;104",
-  "dl123_2023": "decreto.legge:2023-09-15;123", "dl23_2026": "decreto.legge:2026-02-24;23", "tua": "decreto.legislativo:2006-04-03;152",
+  "dl123_2023": "decreto.legge:2023-09-15;123", "dl23_2026": "decreto.legge:2026-02-24;23", "tua": "decreto.legislativo:2006-04-03;152", "dlgs152_2006": "decreto.legislativo:2006-04-03;152",
   # edilizia, urbanistica, paesaggio (sigle alias: tue = T.U. edilizia, cbcp = Codice beni culturali e paesaggio)
   "dpr380_2001": "decreto.del.presidente.della.repubblica:2001-06-06;380", "tue": "decreto.del.presidente.della.repubblica:2001-06-06;380",
   "dlgs42_2004": "decreto.legislativo:2004-01-22;42", "cbcp": "decreto.legislativo:2004-01-22;42",
@@ -22,7 +22,6 @@ ATTI = {"cp": "regio.decreto:1930-10-19;1398:1", "cpp": "decreto.del.presidente.
   "dm1444_1968": "decreto.ministeriale:1968-04-02;1444", "l47_1985": "legge:1985-02-28;47",
   "dl269_2003": "decreto.legge:2003-09-30;269", "dlgs222_2016": "decreto.legislativo:2016-11-25;222",
   "dl69_2024": "decreto.legge:2024-05-29;69", "l241_1990": "legge:1990-08-07;241"}
-SUFF = {"bis": 2, "ter": 3, "quater": 4, "quinquies": 5, "sexies": 6, "septies": 7, "octies": 8, "novies": 9, "decies": 10}
 CTX = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or None)
 OP = urllib.request.build_opener(urllib.request.ProxyHandler(), urllib.request.HTTPSHandler(context=CTX),
   urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -71,23 +70,29 @@ def normattiva_articolo(atto: str, articolo: str, vigenza: str | None = None) ->
     if corpo is None:  # atti lunghi (es. D.Lgs. 42/2004): la pagina e' solo l'indice, l'articolo si carica a parte
         corpo = da_indice(pagina, articolo, vigenza)
     return f"FONTE: {url}\n\n" + corpo + NOTA
+def nd(x): return re.sub(r"[\s\-]+", " ", x.lower()).replace("quattuor", "quater").strip()
 def da_indice(pagina, articolo, vigenza):
     n = re.sub(r"(?i)^art\.?\s*", "", articolo).strip().lower()
     b = re.match(r"\d+", n)
     if not b: return f"Articolo {articolo} non trovato."
-    suf = n[b.end():].strip(" -")
-    sub = SUFF.get(suf, 1) if suf else 1
-    link = [html.unescape(l) for l in re.findall(r"atto/caricaArticolo\?[^\"' <]*", pagina)]
-    ok = [l for l in link if f"art.idArticolo={b.group(0)}&" in l and f"art.idSottoArticolo={sub}&" in l]
-    if not ok: return f"Articolo {articolo} non trovato nell'atto."
-    ver = lambda l: int(re.search(r"art\.versione=(\d+)", l).group(1))
-    scelto = max(ok, key=ver)  # versione piu' alta = testo vigente
-    t = testo(get("https://www.normattiva.it/" + scelto)[1])
-    vig = re.search(r"Testo in vigore dal:[^\n]*", t)
-    m = re.search(r"\n\s*Articolo\s+\d", t)
-    avviso = ("(Atto lungo: testo vigente caricato dall'indice; il parametro 'vigenza' non e' applicato. "
-      "Per versioni storiche usare il link FONTE su Normattiva.)\n" if vigenza else "")
-    return avviso + (vig.group(0) + "\n" if vig else "") + (t[m.start():] if m else t)[:15000].strip()
+    voluto = nd(b.group(0) + " " + n[b.end():])  # es. "29 quaterdecies": come lo chiama Normattiva nella riga 'descrizione'
+    versioni = {}  # sotto-articolo -> (versione piu' alta = testo vigente, link)
+    for l in re.findall(r"atto/caricaArticolo\?[^\"' <]*", pagina):
+        l = html.unescape(l)
+        if f"art.idArticolo={b.group(0)}&" not in l: continue
+        sub, ver = (int(re.search(rf"art\.{k}=(\d+)", l).group(1)) for k in ("idSottoArticolo", "versione"))
+        if sub not in versioni or ver > versioni[sub][0]: versioni[sub] = (ver, l)
+    for sub in sorted(versioni):  # si accetta solo l'articolo la cui descrizione coincide: mai un articolo diverso
+        t = testo(get("https://www.normattiva.it/" + versioni[sub][1])[1])
+        d = re.search(r"descrizione:\s*([^\n]*)", t)
+        if not d or nd(d.group(1)) != voluto: continue
+        vig = re.search(r"Testo in vigore dal:[^\n]*", t)
+        m, k = re.search(r"\n\s*(?:Articolo|Art\.)\s+\d", t), re.search(r"aggiornamenti all'articolo[^\n]*\n", t)
+        inizio = m.start() if m else (k.end() if k else 0)
+        avviso = ("(Atto lungo: testo vigente caricato dall'indice; il parametro 'vigenza' non e' applicato. "
+          "Per versioni storiche usare il link FONTE su Normattiva.)\n" if vigenza else "")
+        return avviso + (vig.group(0) + "\n" if vig else "") + t[inizio:][:15000].strip()
+    return f"Articolo {articolo} non trovato nell'atto."
 @mcp.tool()
 def brocardi_articolo(fonte: str, numero: str) -> str:
     """Testo vigente e massime da Brocardi. fonte: cp, cpp, cc, cpc, tulps, camb, strada, tuel, tued... numero: '697', '20 bis'."""
@@ -117,6 +122,7 @@ def legge_regionale(regione: str, numero: str, anno: str, articolo: str | None =
         i = re.search(rf"(?m)^\s*(?:ARTICOLO|Art\.) {a}\s*$", t)
         j = re.search(r"(?m)^\s*\[?\s*(?:ARTICOLO|Art\.) \d", t[i.end():]) if i else None
         t = t[i.start():i.end() + (j.start() if j else 20000)] if i else f"Articolo {articolo} non trovato.\n" + t[:3000]
+    if not articolo and (k := t.find("LEGGE REGIONALE n.")) > 0: t = t[k:]  # toglie il menu del sito
     return f"FONTE: {url}\n(testo multivigente: i numeri tra [ ] sono note di modifica)\n\n" + t[:30000]
 _ELENCO, _TESTI = {}, {}
 def norm(x): return "".join(c for c in unicodedata.normalize("NFD", x.lower()) if unicodedata.category(c) != "Mn")
